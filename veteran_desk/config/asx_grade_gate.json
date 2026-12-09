@@ -1,0 +1,5 @@
+{
+  "asx_a_grade_half_size": false,
+  "size_fraction": 0.5,
+  "_note": "Brent rule: ASX A-grade at half size ONLY after a week of results. Leave false until the asx_a_report shows >= 7 days of evidence and Brent switches it on. A+ is always full size. ASX is long-only. Paper book only; live mode is not touched by this file."
+}
