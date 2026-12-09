@@ -1,8 +1,8 @@
 #!/Library/Frameworks/Python.framework/Versions/3.14/bin/python3
 """US-universe pre-open screener (PAPER desk, IDEA SOURCE ONLY - never orders).
 
-Stage 1 (default): build universe = Nasdaq-listed common stocks (nasdaqtrader nasdaqlisted.txt,
-non-test, non-ETF, common/ordinary/ADS only) + S&P 500/400/600 constituents (Wikipedia).
+Stage 1 (default): build universe = Nasdaq-listed + NYSE/NYSE American/Arca/Cboe-listed common stocks (nasdaqtrader
+nasdaqlisted.txt + otherlisted.txt, non-test, non-ETF, common/ordinary/ADS only) + S&P 500/400/600 constituents (Wikipedia).
 Pull real data (yfinance daily 1y + 5m pre/post 5d), filter price >= $5 and 20d avg $vol >= $20M,
 rank by pre-market gap vs prior close, relative volume, 52w-high proximity/breakout and dated
 catalysts (Nasdaq earnings calendar, SEC EDGAR current 8-K feed, Yahoo news keywords).
@@ -70,6 +70,30 @@ def nasdaq_listed(errors):
     except Exception as e:
         errors.append(f"nasdaqlisted.txt failed: {e}")
         return [], 0
+
+
+def other_listed(errors):
+    """NYSE / NYSE American / NYSE Arca / Cboe-listed names (nasdaqtrader otherlisted.txt). Without this file the screen only
+    saw Nasdaq listings + S&P 1500, so every NYSE small/mid cap outside the S&P indices (thousands of names) was invisible."""
+    try:
+        r = requests.get("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt",
+                         headers={"User-Agent": WEB_UA}, timeout=30)
+        r.raise_for_status()
+        return parse_other_listed(r.text)
+    except Exception as e:
+        errors.append(f"otherlisted.txt failed: {e}")
+        return [], 0
+
+
+def parse_other_listed(text):
+    df = pd.read_csv(io.StringIO(text), sep="|", dtype=str)
+    df = df[~df["ACT Symbol"].str.startswith("File Creation Time", na=True)]
+    raw_n = len(df)
+    df = df[(df["Test Issue"] == "N") & (df["ETF"] == "N")]
+    name = df["Security Name"].fillna("")
+    df = df[name.str.contains(COMMON_RX) & ~name.str.contains(NONCOMMON_RX)]
+    df = df[~df["ACT Symbol"].str.contains(r"[\$\.\^]", regex=True)]
+    return sorted(df["ACT Symbol"].str.strip()), raw_n
 
 
 def sp_list(url, errors, label):
@@ -283,16 +307,17 @@ def run_screen():
     errors = []
     log("universe...")
     nq, nq_raw = nasdaq_listed(errors)
+    ol, ol_raw = other_listed(errors)
     sp5 = sp_list("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", errors, "S&P 500")
     sp4 = sp_list("https://en.wikipedia.org/wiki/List_of_S%26P_400_companies", errors, "S&P 400")
     sp6 = sp_list("https://en.wikipedia.org/wiki/List_of_S%26P_600_companies", errors, "S&P 600")
     member = {}
-    for lab, lst in (("NASDAQ", nq), ("SP500", sp5), ("SP400", sp4), ("SP600", sp6)):
+    for lab, lst in (("NASDAQ", nq), ("NYSE/OTHER", ol), ("SP500", sp5), ("SP400", sp4), ("SP600", sp6)):
         for t in lst:
             member.setdefault(t, []).append(lab)
     excluded = sorted(t for t in member if t in NEVER_REENTER | HELD)
     universe = sorted(t for t in member if t not in NEVER_REENTER | HELD)
-    log(f"universe {len(universe)} (nasdaq common {len(nq)}/{nq_raw} rows, sp500 {len(sp5)}, sp400 {len(sp4)}, sp600 {len(sp6)}); excluded {excluded}")
+    log(f"universe {len(universe)} (nasdaq common {len(nq)}/{nq_raw} rows, nyse/other common {len(ol)}/{ol_raw} rows, sp500 {len(sp5)}, sp400 {len(sp4)}, sp600 {len(sp6)}); excluded {excluded}")
 
     log("daily bars (1y)...")
     dfr, dfail = dl(universe, 400, period="1y", interval="1d")
@@ -397,7 +422,7 @@ def run_screen():
     doc = {"schema": "us_universe_screen_v1", "watch_only": True, "paper_only": True,
            "generated_at": now.isoformat(), "generated_at_et": now_et.isoformat(),
            "note": "IDEA SOURCE ONLY - not orders. Real data only; every idea must still pass V1 gates.",
-           "sources": {"universe": ["nasdaqtrader nasdaqlisted.txt", "Wikipedia S&P 500/400/600 lists"],
+           "sources": {"universe": ["nasdaqtrader nasdaqlisted.txt", "nasdaqtrader otherlisted.txt (NYSE/NYSE American/Arca/Cboe)", "Wikipedia S&P 500/400/600 lists"],
                        "prices": "yfinance (Yahoo) 1y daily bars + 5d 5-minute bars incl. pre-market",
                        "catalysts": ["Nasdaq earnings calendar api.nasdaq.com", "SEC EDGAR current 8-K atom feed (24h)",
                                      "Yahoo news headlines (top 80 by score + top 25 gappers, 36h)"]},
@@ -410,7 +435,7 @@ def run_screen():
                             "gap_pct = last pre-market 5m close vs prior regular-session close; None = no pre-market print yet.",
                             "Nasdaq-calendar 'today pre-market' earnings may not have been released at screen time."],
            "excluded_never_reenter": sorted(NEVER_REENTER), "excluded_held": sorted(HELD), "excluded_present_in_universe": excluded,
-           "counts": {"nasdaq_listed_rows": nq_raw, "nasdaq_common": len(nq), "sp500": len(sp5), "sp400": len(sp4),
+           "counts": {"nasdaq_listed_rows": nq_raw, "nasdaq_common": len(nq), "other_listed_rows": ol_raw, "other_common": len(ol), "sp500": len(sp5), "sp400": len(sp4),
                       "sp600": len(sp6), "universe_unique_after_exclusions": len(universe),
                       "daily_data_ok": len(dm), "daily_data_failed": len(dfail), "passed_filters": len(passed),
                       "premarket_data_ok": len(pfr), "premarket_volume_available": int(df["pm_vol"].fillna(0).gt(0).sum()), "premarket_print_today": int(df["pm_last"].notna().sum()),
@@ -448,7 +473,7 @@ def build_question(doc):
                      f"{' [52w BREAKOUT]' if r['breakout_prior_day'] or r['breakout_premarket'] else ''}; "
                      f"catalyst: {r['catalyst']}; earnings within 5 trading days per Nasdaq calendar: {r['earnings_within_5d'] or 'none listed'}")
     return f"""US PRE-OPEN UNIVERSE SCREEN READ - {doc['generated_at']} (US cash opens 09:30 ET = 23:30 AEST). PAPER desk, research only.
-A code screen scanned {doc['counts']['universe_unique_after_exclusions']} tickers (all Nasdaq-listed common stocks + S&P 1500); {doc['counts']['passed_filters']} passed price>=$5 and 20d avg dollar volume>=$20M.
+A code screen scanned {doc['counts']['universe_unique_after_exclusions']} tickers (all Nasdaq- and NYSE/other-listed common stocks + S&P 1500); {doc['counts']['passed_filters']} passed price>=$5 and 20d avg dollar volume>=$20M.
 Below is the top {len(doc['shortlist'])} by gap / relative volume / 52w-high proximity / dated catalyst. Numbers are from yfinance + Nasdaq earnings calendar + SEC EDGAR 8-K feed (real, as of {doc['generated_at_et']} ET).
 Already excluded (never re-enter / already held): SOXL, RCL, IAG, META, ISRG, TMO - do not suggest them.
 
@@ -528,7 +553,7 @@ def ingest(tool, adhoc_md, stem):
            "source": {"chatgpt": "chatgpt-codex-cli", "claude": "claude-code-cli"}[tool] + " (us_universe_screen read)",
            "market": "US",
            "note": f"Universe-screen read: graded top {len(scr['shortlist'])} of {scr['counts']['passed_filters']} filtered names "
-                   f"from {scr['counts']['universe_unique_after_exclusions']}-ticker Nasdaq+S&P1500 scan (us_universe_screen_{stamp}.json). "
+                   f"from {scr['counts']['universe_unique_after_exclusions']}-ticker Nasdaq+NYSE/other+S&P1500 scan (us_universe_screen_{stamp}.json). "
                    f"ideas = A+/A only; ADV from desk screen (20d/10d yfinance), spread not measured (null). Model note: {g.get('note','')}"
                    + ("" if ideas else " NONE graded A+/A."),
            "ideas": ideas, "universe_grades": grades,

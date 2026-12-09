@@ -301,6 +301,24 @@ def us_scan(D, log):
         shutil.copy2(src, os.path.join(inp, f + ".orch_tmp")); os.replace(os.path.join(inp, f + ".orch_tmp"), os.path.join(inp, f))
     return True, f"{len(rows)} ranked rows installed"
 
+US_LISTED_MIN = 7000   # nasdaqlisted + otherlisted common/ETF rows after run_scan's own exclusions (~8000 normal)
+US_SCORED_MIN_FRAC = 0.85   # scored US rows / price+ADV-liquid US names: below this, bulk OHLCV chunks were silently lost
+def us_coverage(D, rows=None):
+    """Did tonight's scan cover the full US universe? Reads run_scan's scan_report.json (universe counts) + ranked rows.
+    ok=False (with reasons) when the listed universe is short or the scored set lost names; the plan still builds (logged)."""
+    rep = jload(os.path.join(ORCH, "us_scan", D, "scan_report.json"), None) or jload(os.path.join(BASE, "state", "calendar", "inputs", "scan_report.json"), None) or {}
+    u = rep.get("universe") or {}
+    allr = load_csv(os.path.join(BASE, "state", "calendar", "inputs", "ranked_all_incl_excluded.csv"))
+    n_us_all = sum(1 for r in allr if r.get("venue") == "ibkr") if allr else None
+    n_us_ranked = len(rows) if rows is not None else None
+    listed, liquid = fnum(u.get("us_listed")), fnum(u.get("us_liquid"))
+    why = []
+    if listed is None: why.append("scan_report.json universe counts missing")
+    elif listed < US_LISTED_MIN: why.append(f"US listed universe {listed:.0f} < {US_LISTED_MIN} (nasdaqtrader feed short?)")
+    if liquid and n_us_all is not None and n_us_all < US_SCORED_MIN_FRAC * liquid:
+        why.append(f"only {n_us_all} of {liquid:.0f} liquid US names scored (<{US_SCORED_MIN_FRAC:.0%}): OHLCV/indicator rows lost")
+    return dict(ok=not why, why=why, us_listed=listed, us_liquid=liquid, us_scored=n_us_all, us_ranked=n_us_ranked, feeds={k: v for k, v in (rep.get("feeds") or {}).items() if k.startswith("nasdaqtrader") or k.startswith("yfinance")})
+
 def us_news_lift(c, feed=None, now=None):
     """2026-10-28 Brett 10:37: catalyst.py +0.5 (aligned, <=72h, no conflict) for US; total news lift = max(catalyst_capture flag 0.25, catalyst.py) <= 0.5."""
     try:
@@ -324,10 +342,14 @@ def shadow_record(D, c, hits):
                                     trigger=c.get("trigger"), stop=c.get("stop"), t1=c.get("t1"), t2=c.get("t2"), scan_px=c.get("scan_px"),
                                     book="SHADOW_ZERO_RISK", risk_aud=0), default=str) + "\n")
     except Exception as e: print("shadow_record failed:", e)
-def us_build_plan(D, audusd, log, bars_fn=None, sector_of=None):
+def us_build_plan(D, audusd, log, bars_fn=None, sector_of=None, quote_fn=None):
     """Main book plan_bench_<D>.json (longs + shorts, Brett 2026-10-27 20:56 WITA; direction = scan row dir): primaries for open
-    slots + ranked backups (bench=True)."""
+    slots + ranked backups (bench=True). quote_fn(sym) -> live spread bp | None (default: open_gates.live_spread_bp in
+    production, i.e. when bars_fn is not injected; tests inject neither -> spread from scan columns / daily bars only)."""
     import hunt48_room as HR, hunt48_short_paper as H
+    if quote_fn is None and bars_fn is None and cfg().get("us_live_spread_quotes", True):
+        try: import open_gates as _OG; quote_fn = _OG.live_spread_bp
+        except Exception: quote_fn = None
     bars_fn = bars_fn or HR.daily; sector_of = sector_of or H.sector_of
     rows = [r for r in load_csv(os.path.join(BASE, "state", "calendar", "inputs", "ranked.csv")) if r.get("venue") == "ibkr"]
     regime = "short" if (rows and sum(r.get("dir") == "short" for r in rows) > len(rows) / 2) else "long"
@@ -341,11 +363,31 @@ def us_build_plan(D, audusd, log, bars_fn=None, sector_of=None):
         if why: cut.append(dict(ticker=r["sym"], reason="; ".join(why)[:160])); continue
         pool.append(r)
         if len(pool) >= CAND_N: break
+    # US runner pre-filter (Brent 2026-12-09): liquid gap / high-relvol movers deep in the trend-ranked list are promoted into the
+    # pool (they still pass quick_screen, build_candidate, the spread filter and clearance; grade bar unchanged).
+    import us_runner_filter as RF
+    C = cfg(); RS = RF.settings(C); runner_meta = {}
+    if RS["enabled"]:
+        rruns, rlog = RF.runner_rows(rows, bars_fn, RS, exclude={r["sym"] for r in pool}, quote_fn=quote_fn)
+        gcut = []
+        for r, m in rruns:
+            why = quick_screen(r, r["dir"])
+            if why: gcut.append(dict(ticker=r["sym"], reason="; ".join(why)[:160])); cut.append(dict(ticker=r["sym"], reason=("runner: " + "; ".join(why))[:160])); continue
+            pool.append(r); runner_meta[r["sym"]] = m
+        rlog["gate_cut"] = gcut; rlog["added_to_pool"] = list(runner_meta)
+        log.append(dict(step="runner_prefilter", settings=RS, **rlog))
+    max_spread = fnum(C.get("us_max_spread_pct"), RF.US_MAX_SPREAD_PCT)
     cands = []
     for i, r in enumerate(pool, 1):
-        c, why = build_candidate(r, r["dir"], audusd, bars_fn(r["sym"]), us_room=True)   # review fix #5: one room definition
+        bars = bars_fn(r["sym"])
+        c, why = build_candidate(r, r["dir"], audusd, bars, us_room=True)   # review fix #5: one room definition
+        why = list(why or []) + RF.liquidity_block(r, bars, max_spread, quote_fn=quote_fn)       # liquidity/spread filter (all US candidates)
         if c is None or why: cut.append(dict(ticker=r["sym"], reason="; ".join(why)[:160])); continue
         c["scan_rank"] = i; c["universe_pos"] = pos.get(r["sym"]); c["universe_n"] = len(ordered)
+        c["spread_est_pct"] = r.get("spread_est_pct"); c["spread_src"] = r.get("spread_src")
+        m = runner_meta.get(r["sym"])
+        if m:
+            c["runner"] = m; c["runner_bonus"] = round(RS["bonus_max"] * m["runner_score"], 3); c["score"] = round(c["score"] + c["runner_bonus"], 3)
         cands.append(c)
     try:   # catalyst flag into scoring (Brett 2026-10-28 04:50 WITA): +CAT_BONUS when state/catalyst_capture/<D>.json flags the name
         import catalyst_capture as CC; cf = CC.load_flags(D)
@@ -380,7 +422,9 @@ def us_build_plan(D, audusd, log, bars_fn=None, sector_of=None):
         os.makedirs(os.path.join(ORCH, "us_scan", D), exist_ok=True); shutil.copy2(pth, os.path.join(ORCH, "us_scan", D, "prev_plan_bench.json"))
     atomic(pth, P)
     an = {c["ticker"]: c for c in cands}
-    atomic(os.path.join(ORCH, "us_scan", D, "candidates.json"), dict(regime=regime, cands=cands, cut=cut[:200], pool=len(pool), rows=len(rows)))
+    cov = us_coverage(D, rows); log.append(dict(step="us_coverage", **cov))
+    atomic(os.path.join(ORCH, "us_scan", D, "candidates.json"), dict(regime=regime, cands=cands, cut=cut[:200], pool=len(pool), rows=len(rows),
+                                                                   runners=sorted(runner_meta), coverage=cov))
     log.append(dict(step="sanity_reject", rejected=[x for x in cut if "sanity:" in x["reason"]][:200]))
     log.append(dict(step="plan_bench", primaries=[c["ticker"] for c in prim], backups=[c["ticker"] for c in back], cut=len(cut)))
     return P, an
