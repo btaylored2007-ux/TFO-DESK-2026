@@ -126,6 +126,7 @@ COST_RT_LEGACY_20261029 = {"US": .0010, "ASX": .0020, "FX": .0003, "FUT": .0006,
            "LSE": .0020, "Euronext": .0020, "XETRA": .0020, "TSE": .0020, "HKEX": .0020, "SGX": .0020,
            "KRX": .0020, "TWSE": .0020, "NSE": .0020, "NZX": .0020, "SIX": .0020, "BME": .0020, "MILAN": .0020,
            "NORDIC": .0020, "TSX": .0010, "SSE": .0020, "SZSE": .0020}   # intl equities ~20bp RT default; crypto: Kraken 0.25% maker in + 0.40% taker out
+from veteran_desk import asx_grade_gate as AG   # asx_a_gate_20261209
 from veteran_desk import cost_tables as CT   # ONE SOURCE for cost tables (book/desk/gate_v2) - tfo_costmodel_20261030
 COST_RT = CT.venue_rt_table()   # venue RT fractions DERIVED from CT tables (legacy shape); frozen pre-cutover table above is used ONLY to re-baseline peaks
 # ---- PER-VENUE COST MODEL (tfo_costmodel_20261030; PAPER). COST_RT above kept ONLY as legacy fallback / pre-trade estimate. ----
@@ -1168,10 +1169,18 @@ def tick(price_fn=None, au=None, queue_path=None):
         _grade = e.get("grade") if e.get("grade") in ("A+", "A") else None; _crypto = seat == "crypto"   # kaiseat 15:04 WITA: real grade field; crypto rails by SEAT, not KRAKEN: prefix
         rp = risk_plan(eq, _grade or "A", bool(e.get("chal_agree")), float(e.get("gate_size_mult") or 1.0) * mult, floor=RISK_CRYPTO_MIN if _crypto else None, seat_pct=None if (seat in DEX_SEATS and seat_red(B)) else e.get("seat_risk_pct"))
         pct = rp["pct"]; risk = SEAT_SEED * SPEC_SLEEVE_PCT * RISK_SPEC_OF_SLEEVE * mult if spec else rp["risk_aud"]
+        _ag = AG.decide(e.get("side"), _grade, P.venue_of(e["ticker"]))   # asx_a_gate_20261209 (Brent): ASX A long = reject (default) or half of A+ when config flag on; ASX A short = reject; A+ untouched
+        if _ag["action"] == "half":
+            if spec: risk = risk * _ag["fraction"]
+            else: rp = risk_plan(eq, "A+", False, float(e.get("gate_size_mult") or 1.0) * mult); pct = rp["pct"]; risk = rp["risk_aud"]   # sized as A+ through every cap, halved after the caps
+        _gsz = "A+" if _ag["action"] == "half" else _grade
         try: per = aud(e["ticker"], abs(entry - stop), au); _u = aud(e["ticker"], entry, au)
         except FxUnavailable as fx_: upd[e["id"]] = dict(state="expired", why=str(fx_)); ev.append((e["id"], "blocked", str(fx_))); continue   # fxsize 29 Oct: fail closed
         _cx = P.venue_of(e["ticker"]) == "CRYPTO"; q = (crypto_units(risk / per) if _cx else int(risk / per)) if per > 0 else 0; bad = None   # tfo_review_20261030 fractional crypto
         if _grade is None: bad = "missing_grade"   # kaiseat: no grade field -> reject the arm
+        elif _ag["action"] == "reject":
+            bad = _ag["reason"]
+            if _ag["shadow"]: AG.log_rejection(e, seat, _ag["reason"], t)   # asx_a_gate_20261209: evidence for asx_a_report.py
         elif _crypto and _grade != "A+" and now() < SOFT_TRIM_UNTIL: bad = "soft_trim_a_plus_only"   # softtrim 2026-10-29 16:12 WITA: new crypto arms A+ only (new arms only)
         elif rp.get("reject") and not spec: bad = rp["reject"]   # railfix 2026-10-29: sub-floor idea rejected at arm, never lifted
         elif not spec and eq > 0 and per * q > eq * RISK_MAX + 0.01: q = int(eq * RISK_MAX / per)   # per-trade hard cap 5% of seat equity (cuts only)
@@ -1197,10 +1206,13 @@ def tick(price_fn=None, au=None, queue_path=None):
         else: _mr, _uu = 1.0, _u
         if not bad and _uu > 0 and q * _uu * _mr > eq * _cap:   # seatcap 30 Oct: per-position seat cap (cuts only)
             q = crypto_units(eq * _cap / (_uu * _mr)) if _cx else int(eq * _cap / (_uu * _mr))
-            _abind = (not _crypto and _grade == "A" and _basis == "notional" and abs(_cap - SEAT_NOTIONAL_CAP) < 1e-9)
+            _abind = (not _crypto and _gsz == "A" and _basis == "notional" and abs(_cap - SEAT_NOTIONAL_CAP) < 1e-9)
             if _abind and per > 0: q = min(q, int(eq * RISK_A_CAPBIND_MIN / per))   # tfo_review_fix_20261031: A with 40% cap binding SIZES at 1.5% target (capped by notional) - not a floor, never rejects
-            _capfl = RISK_CRYPTO_MIN if _crypto else (RISK_A_CAPBIND_MIN if (_grade == "A" and _basis == "notional" and abs(_cap - SEAT_NOTIONAL_CAP) < 1e-9) else (RISK_MIN if _grade in ("A", "A+") else RISK_NON_A_MIN))   # tfo_a1pct_20261031: A 1.5% when 40% cap binds; else A 1%; non-A 2%
+            _capfl = RISK_CRYPTO_MIN if _crypto else (RISK_A_CAPBIND_MIN if (_gsz == "A" and _basis == "notional" and abs(_cap - SEAT_NOTIONAL_CAP) < 1e-9) else (RISK_MIN if _gsz in ("A", "A+") else RISK_NON_A_MIN))   # tfo_a1pct_20261031: A 1.5% when 40% cap binds; else A 1%; non-A 2%
             if not spec and not _abind and per * q < eq * _capfl - 0.01: bad = "seat_cap_%s_%dpct: risk after cap %.2f%% < floor" % (_basis, _cap * 100, per * q / eq * 100 if eq > 0 else 0)
+        if not bad and _ag["action"] == "half":   # asx_a_gate_20261209: exactly `fraction` x the A+ position after every A+ cap - never lifted, no floor
+            q = crypto_units(q * _ag["fraction"]) if _cx else int(q * _ag["fraction"]); pct = round(pct * _ag["fraction"], 5)
+            rp = dict(rp, warning="asx_a_half: ASX A-grade at %.0f%% of the A+ position" % (_ag["fraction"] * 100))
         if not bad and _gp and e.get("side") in ("LONG", "SHORT") and px is not None and ((L and entry < px) or (not L and entry > px)) and e.get("order_type") != "stop_limit":   # gapguard: futures/thin limit dip-buy needs a completed stabilisation bar
             try: _bars = BARS_FN(e["ticker"], _cx)
             except Exception: _bars = None
@@ -1259,7 +1271,7 @@ def tick(price_fn=None, au=None, queue_path=None):
         if not bad and _uu > 0 and q * _uu * _mr > eq * _cap + 0.01: bad = "seat_cap_%s_%dpct: final size %.0f%% of seat (rounding)" % (_basis, _cap * 100, q * _uu * _mr / eq * 100 if eq > 0 else 999)   # seatcap: re-check after futures/spec resizing
         if bad: upd[e["id"]] = dict(state="expired", why=bad); ev.append((e["id"], "blocked", bad)); continue
         B["positions"][e["id"]] = dict(id=e["id"], seat=seat, ticker=e["ticker"], side=e["side"], entry=entry, stop=stop, target=float(e["target"]), shares=q,
-            risk_aud=round(per * q, 2), gap_risk_aud=round(_per_gap * q, 2) if _gp else None, risk_pct=pct, sleeve="spec" if spec else "core", size_mult=mult, gate_size_mult=e.get("gate_size_mult"), sizing_warning=rp["warning"], floor_note=_floor_note, posture=post, status="armed", queued_for_open=not session_open(P.venue_of(e["ticker"]), t), seat_risk_pct=e.get("seat_risk_pct"), override=bool(e.get("override")), order_type=e.get("order_type") if e.get("order_type") in ("limit", "stop_limit") else ("limit" if px and ((L and entry <= px) or (not L and entry >= px)) else "stop_limit"), armed_utc=t.isoformat(), venue=P.venue_of(e["ticker"]), hash=e.get("hash"), pre_trade=pt, scale_t1=True, grade=_grade, tags=e.get("tags"))
+            risk_aud=round(per * q, 2), gap_risk_aud=round(_per_gap * q, 2) if _gp else None, risk_pct=pct, sleeve="spec" if spec else "core", size_mult=mult, gate_size_mult=e.get("gate_size_mult"), sizing_warning=rp["warning"], floor_note=_floor_note, posture=post, status="armed", queued_for_open=not session_open(P.venue_of(e["ticker"]), t), seat_risk_pct=e.get("seat_risk_pct"), override=bool(e.get("override")), order_type=e.get("order_type") if e.get("order_type") in ("limit", "stop_limit") else ("limit" if px and ((L and entry <= px) or (not L and entry >= px)) else "stop_limit"), armed_utc=t.isoformat(), venue=P.venue_of(e["ticker"]), hash=e.get("hash"), pre_trade=pt, scale_t1=True, grade=_grade, tags=e.get("tags"), **({"asx_a_half": True, "asx_a_fraction": _ag["fraction"]} if _ag["action"] == "half" else {}))
         upd[e["id"]] = dict(state="armed", armed_utc=t.isoformat(), px_at_approval=px, shares=q, risk_aud=round(per * q), **({"floor_note": _floor_note} if _floor_note else {})); ev.append((e["id"], "armed", q))
     for seat, B in D["seats"].items():   # 2. code-only fills / stops / targets, per seat book
         for k, p in B["positions"].items():
